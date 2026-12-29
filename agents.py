@@ -203,4 +203,3 @@ def validator_agent(base_res, cand_res):
     )
     verdict = "PASS (Ready for Human Approval)" if passed else "REJECT (Keep Baseline)"
     return {"passed": passed, "verdict": verdict}
-    
