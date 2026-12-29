@@ -4,27 +4,42 @@ import streamlit as st
 from google import genai
 from google.genai import types
 
+
 def scout_agent(df):
     if df.isnull().any().any():
         return {"status": "WARN", "msg": "Missing values detected in market data."}
     return {"status": "OK", "msg": f"Validated {len(df)} OHLCV candles. Ready for setup."}
 
+
 def trader_agent(strategy):
     return {
         "status": "ACTIVE",
-        "msg": f"Monitoring MA({strategy['fast_ma']}/{strategy['slow_ma']}) crossover."
+        "msg": f"Monitoring MA({strategy['fast_ma']}/{strategy['slow_ma']}) crossover.",
     }
+
 
 def risk_agent(risk_limits, rejected_count):
     return {
         "status": "GUARDING",
-        "msg": f"Max DD: {risk_limits['max_drawdown_pct']*100:.0f}% | Blocked orders: {rejected_count}"
+        "msg": f"Max DD: {risk_limits['max_drawdown_pct']*100:.0f}% | Blocked orders: {rejected_count}",
     }
 
+
+def _get_api_key() -> str:
+    env_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    try:
+        return str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+    except Exception:
+        return ""
+
+
 def _call_gemini_json(prompt: str, model: str = "gemini-2.5-flash"):
-    api_key = (os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")).strip()
+    api_key = _get_api_key()
     if not api_key:
-        return None
+        raise RuntimeError("Missing GEMINI_API_KEY in env or Streamlit secrets")
+
     client = genai.Client(api_key=api_key)
     resp = client.models.generate_content(
         model=model,
@@ -34,11 +49,21 @@ def _call_gemini_json(prompt: str, model: str = "gemini-2.5-flash"):
             temperature=0.2,
         ),
     )
-    return json.loads(resp.text)
+    raw = (resp.text or "").strip()
+    if not raw:
+        raise RuntimeError("Empty response from Gemini API")
+    return json.loads(raw)
+
+
+def _short_err(exc: Exception) -> str:
+    first_line = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+    return first_line[:95]
+
 
 def critic_agent(trades_df):
     if trades_df.empty:
         return {"status": "WAITING", "msg": "No completed trades yet to review."}
+
     win_rate = float((trades_df["pnl"] > 0).mean() * 100)
     avg_pnl = float(trades_df["pnl"].mean())
     base_msg = f"{len(trades_df)} trades | Win rate: {win_rate:.1f}% | Avg PnL: ${avg_pnl:.2f}"
@@ -50,11 +75,13 @@ def critic_agent(trades_df):
     )
     try:
         data = _call_gemini_json(prompt)
-        if data and "hypothesis" in data:
-            return {"status": "AI_REVIEWED", "msg": f"{base_msg} | AI: {data['hypothesis']}"}
-    except Exception:
-        pass
-    return {"status": "DEMO_REVIEWED", "msg": base_msg}
+        if isinstance(data, dict) and data.get("hypothesis"):
+            hyp = str(data["hypothesis"]).strip()[:140]
+            return {"status": "AI_REVIEWED", "msg": f"{base_msg} | AI: {hyp}"}
+        return {"status": "DEMO_REVIEWED", "msg": f"{base_msg} | err: Invalid JSON schema"}
+    except Exception as exc:
+        return {"status": "DEMO_REVIEWED", "msg": f"{base_msg} | err: {_short_err(exc)}"}
+
 
 def evolver_agent(strategy, trades_df=None):
     candidate = strategy.copy()
@@ -65,7 +92,9 @@ def evolver_agent(strategy, trades_df=None):
 
     stats = ""
     if trades_df is not None and not trades_df.empty:
-        stats = f"Trades: {len(trades_df)}, WinRate: {(trades_df['pnl'] > 0).mean()*100:.1f}%, AvgPnL: {trades_df['pnl'].mean():.2f}"
+        win_rate = float((trades_df["pnl"] > 0).mean() * 100)
+        avg_pnl = float(trades_df["pnl"].mean())
+        stats = f"Trades: {len(trades_df)}, WinRate: {win_rate:.1f}%, AvgPnL: {avg_pnl:.2f}"
 
     prompt = (
         "You are EVOLVER. Propose ONE bounded change to fast_ma (integer between 3 and 12) "
@@ -75,16 +104,17 @@ def evolver_agent(strategy, trades_df=None):
     )
     try:
         data = _call_gemini_json(prompt)
-        if data:
+        if isinstance(data, dict):
             f_ma = max(3, min(12, int(data.get("fast_ma", default_fast))))
             s_ma = max(f_ma + 3, min(30, int(data.get("slow_ma", strategy["slow_ma"]))))
             candidate["fast_ma"] = f_ma
             candidate["slow_ma"] = s_ma
-            reason = str(data.get("reason", "AI bounded MA adjustment"))[:120]
+            reason = str(data.get("reason", "AI bounded MA adjustment")).strip()[:120]
             return candidate, f"AI V1.1: MA({f_ma}/{s_ma}) — {reason}"
-    except Exception:
-        pass
-    return candidate, default_note
+        return candidate, f"{default_note} [Invalid JSON schema]"
+    except Exception as exc:
+        return candidate, f"{default_note} [{_short_err(exc)}]"
+
 
 def validator_agent(base_res, cand_res):
     passed = (cand_res["total_return_pct"] > base_res["total_return_pct"]) and (
