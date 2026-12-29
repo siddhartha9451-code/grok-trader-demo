@@ -1,5 +1,6 @@
 import json
 import os
+import time
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -55,6 +56,26 @@ def _discover_gemini_models(client: genai.Client) -> list[str]:
     return discovered[:5]
 
 
+def _is_retryable_err(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    return any(
+        token in msg
+        for token in (
+            "404",
+            "NOT_FOUND",
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "500",
+            "502",
+            "503",
+            "504",
+            "UNAVAILABLE",
+            "OVERLOADED",
+            "DEADLINE_EXCEEDED",
+        )
+    )
+
+
 def _call_gemini_json(prompt: str, model: str | None = None):
     api_key = _get_api_key()
     if not api_key:
@@ -63,46 +84,34 @@ def _call_gemini_json(prompt: str, model: str | None = None):
     client = genai.Client(api_key=api_key)
     models_to_try = [model] if model else list(MODEL_CANDIDATES)
 
+    for m in _discover_gemini_models(client):
+        if m not in models_to_try:
+            models_to_try.append(m)
+
     last_err = None
     for m in models_to_try:
-        try:
-            resp = client.models.generate_content(
-                model=m,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.2,
-                ),
-            )
-            raw = (resp.text or "").strip()
-            if not raw:
-                raise RuntimeError("Empty response from Gemini API")
-            return json.loads(raw)
-        except Exception as exc:
-            last_err = exc
-            if "404" in str(exc) or "NOT_FOUND" in str(exc):
-                continue
-            raise
-
-    for m in _discover_gemini_models(client):
-        if m in models_to_try:
-            continue
-        try:
-            resp = client.models.generate_content(
-                model=m,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.2,
-                ),
-            )
-            raw = (resp.text or "").strip()
-            if not raw:
-                raise RuntimeError("Empty response from Gemini API")
-            return json.loads(raw)
-        except Exception as exc:
-            last_err = exc
-            continue
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=m,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.2,
+                    ),
+                )
+                raw = (resp.text or "").strip()
+                if not raw:
+                    raise RuntimeError("Empty response from Gemini API")
+                return json.loads(raw)
+            except Exception as exc:
+                last_err = exc
+                if _is_retryable_err(exc):
+                    if attempt == 0 and ("503" in str(exc) or "UNAVAILABLE" in str(exc) or "429" in str(exc)):
+                        time.sleep(0.8)
+                        continue
+                    break
+                raise
 
     raise last_err or RuntimeError("No supported Gemini model responded")
 
