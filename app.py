@@ -1,3 +1,4 @@
+ import altair as alt
 import streamlit as st
 from agents import (
     critic_agent,
@@ -85,7 +86,22 @@ m2.metric("Net Return", f"{base_res['total_return_pct']:.2f}%")
 m3.metric("Max Drawdown", f"{base_res['max_drawdown_pct']:.2f}%")
 
 if not base_res["equity_curve"].empty:
-    st.line_chart(base_res["equity_curve"].set_index("timestamp")["equity"], width="stretch")
+    eq_chart_df = base_res["equity_curve"].copy()
+    eq_chart_df["timestamp"] = eq_chart_df["timestamp"].astype(str)
+    y_min = float(eq_chart_df["equity"].min()) * 0.98
+    y_max = float(eq_chart_df["equity"].max()) * 1.02
+
+    chart = (
+        alt.Chart(eq_chart_df)
+        .mark_line()
+        .encode(
+            x=alt.X("timestamp:N", title="Time", axis=alt.Axis(labelAngle=-25, tickCount=8)),
+            y=alt.Y("equity:Q", title="Equity ($)", scale=alt.Scale(domain=[y_min, y_max])),
+            tooltip=["timestamp", "equity"],
+        )
+        .properties(height=300)
+    )
+    st.altair_chart(chart, width="stretch")
 
 st.subheader("Strategy Approval Queue")
 st.write(
@@ -100,4 +116,4 @@ st.subheader("Simulated Trade Journal")
 if base_res["trades"].empty:
     st.write("No completed trades for this seed.")
 else:
-    st.dataframe(base_res["trades"], width="stretch") 
+    st.dataframe(base_res["trades"], width="stretch")
