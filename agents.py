@@ -5,6 +5,13 @@ from google import genai
 from google.genai import types
 
 
+MODEL_CANDIDATES = [
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+]
+
+
 def scout_agent(df):
     if df.isnull().any().any():
         return {"status": "WARN", "msg": "Missing values detected in market data."}
@@ -35,24 +42,70 @@ def _get_api_key() -> str:
         return ""
 
 
-def _call_gemini_json(prompt: str, model: str = "gemini-2.5-flash"):
+def _discover_gemini_models(client: genai.Client) -> list[str]:
+    discovered = []
+    try:
+        for m in client.models.list():
+            name = getattr(m, "name", "") or ""
+            clean = name.replace("models/", "").strip()
+            if "gemini" in clean.lower() and clean not in discovered:
+                discovered.append(clean)
+    except Exception:
+        pass
+    return discovered[:5]
+
+
+def _call_gemini_json(prompt: str, model: str | None = None):
     api_key = _get_api_key()
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY in env or Streamlit secrets")
 
     client = genai.Client(api_key=api_key)
-    resp = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.2,
-        ),
-    )
-    raw = (resp.text or "").strip()
-    if not raw:
-        raise RuntimeError("Empty response from Gemini API")
-    return json.loads(raw)
+    models_to_try = [model] if model else list(MODEL_CANDIDATES)
+
+    last_err = None
+    for m in models_to_try:
+        try:
+            resp = client.models.generate_content(
+                model=m,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            raw = (resp.text or "").strip()
+            if not raw:
+                raise RuntimeError("Empty response from Gemini API")
+            return json.loads(raw)
+        except Exception as exc:
+            last_err = exc
+            if "404" in str(exc) or "NOT_FOUND" in str(exc):
+                continue
+            raise
+
+    # Agar static candidates 404 de rahe hon, to account ke liye available Gemini model try karein
+    for m in _discover_gemini_models(client):
+        if m in models_to_try:
+            continue
+        try:
+            resp = client.models.generate_content(
+                model=m,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            raw = (resp.text or "").strip()
+            if not raw:
+                raise RuntimeError("Empty response from Gemini API")
+            return json.loads(raw)
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    raise last_err or RuntimeError("No supported Gemini model responded")
 
 
 def _short_err(exc: Exception) -> str:
