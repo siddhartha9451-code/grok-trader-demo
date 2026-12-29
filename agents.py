@@ -1,203 +1,123 @@
-import json
-import os
-import time
-import streamlit as st
-from google import genai
-from google.genai import types
+import numpy as np
+import pandas as pd
 
 
-MODEL_CANDIDATES = [
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-flash",
-]
+def generate_synthetic_ohlcv(seed: int = 42, bars: int = 200) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    returns = rng.normal(loc=0.0006, scale=0.012, size=bars)
+    close = 100.0 * np.cumprod(1.0 + returns)
 
+    open_px = np.concatenate([[100.0], close[:-1]])
+    spread = np.abs(rng.normal(0.006, 0.004, size=bars))
+    high = np.maximum(open_px, close) * (1.0 + spread)
+    low = np.minimum(open_px, close) * (1.0 - spread)
 
-def scout_agent(df):
-    if df.isnull().any().any():
-        return {"status": "WARN", "msg": "Missing values detected in market data."}
-    return {"status": "OK", "msg": f"Validated {len(df)} OHLCV candles. Ready for setup."}
-
-
-def trader_agent(strategy):
-    return {
-        "status": "ACTIVE",
-        "msg": f"Monitoring MA({strategy['fast_ma']}/{strategy['slow_ma']}) crossover.",
-    }
-
-
-def risk_agent(risk_limits, rejected_count):
-    return {
-        "status": "GUARDING",
-        "msg": f"Max DD: {risk_limits['max_drawdown_pct']*100:.0f}% | Blocked orders: {rejected_count}",
-    }
-
-
-def _get_api_key() -> str:
-    env_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if env_key:
-        return env_key
-    try:
-        return str(st.secrets.get("GEMINI_API_KEY", "")).strip()
-    except Exception:
-        return ""
-
-
-def _discover_gemini_models(client: genai.Client) -> list[str]:
-    discovered = []
-    try:
-        for m in client.models.list():
-            name = getattr(m, "name", "") or ""
-            clean = name.replace("models/", "").strip()
-            if "gemini" in clean.lower() and clean not in discovered:
-                discovered.append(clean)
-    except Exception:
-        pass
-    return discovered[:5]
-
-
-def _is_retryable_err(exc: Exception) -> bool:
-    msg = str(exc).upper()
-    return any(
-        token in msg
-        for token in (
-            "404",
-            "NOT_FOUND",
-            "429",
-            "RESOURCE_EXHAUSTED",
-            "500",
-            "502",
-            "503",
-            "504",
-            "UNAVAILABLE",
-            "OVERLOADED",
-            "DEADLINE_EXCEEDED",
-        )
+    timestamps = pd.date_range("2026-01-01 00:00:00", periods=bars, freq="6h")
+    return pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": np.round(open_px, 2),
+            "high": np.round(high, 2),
+            "low": np.round(low, 2),
+            "close": np.round(close, 2),
+        }
     )
 
 
-def _call_gemini_json(prompt: str, model: str | None = None):
-    api_key = _get_api_key()
-    if not api_key:
-        raise RuntimeError("Missing GEMINI_API_KEY in env or Streamlit secrets")
+def backtest_ma_crossover(
+    df: pd.DataFrame,
+    fast_ma: int,
+    slow_ma: int,
+    initial_capital: float = 10000.0,
+    max_drawdown_pct: float = 0.10,
+) -> dict:
+    data = df.copy()
+    data["fast"] = data["close"].rolling(fast_ma).mean()
+    data["slow"] = data["close"].rolling(slow_ma).mean()
 
-    client = genai.Client(api_key=api_key)
-    models_to_try = [model] if model else list(MODEL_CANDIDATES)
+    signal = (data["fast"] > data["slow"]).astype(int).shift(1).fillna(0)
 
-    for m in _discover_gemini_models(client):
-        if m not in models_to_try:
-            models_to_try.append(m)
+    equity = initial_capital
+    position_qty = 0.0
+    entry_price = 0.0
+    entry_time = None
 
-    last_err = None
-    for m in models_to_try:
-        for attempt in range(2):
-            try:
-                resp = client.models.generate_content(
-                    model=m,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.2,
-                    ),
+    equity_curve = []
+    trades = []
+    peak_equity = initial_capital
+    rejected_orders = 0
+    trading_halted = False
+
+    for i in range(1, len(data)):
+        px = float(data["close"].iloc[i])
+        ts = data["timestamp"].iloc[i]
+        desired_long = int(signal.iloc[i]) == 1
+
+        if not trading_halted:
+            if desired_long and position_qty == 0.0:
+                alloc = equity * 0.95
+                position_qty = alloc / px
+                entry_price = px
+                entry_time = ts
+            elif (not desired_long) and position_qty > 0.0:
+                exit_val = position_qty * px
+                entry_val = position_qty * entry_price
+                pnl = exit_val - entry_val
+                equity += pnl
+                trades.append(
+                    {
+                        "timestamp": entry_time,
+                        "entry": round(entry_price, 2),
+                        "exit": round(px, 2),
+                        "pnl": round(pnl, 2),
+                    }
                 )
-                raw = (resp.text or "").strip()
-                if not raw:
-                    raise RuntimeError("Empty response from Gemini API")
-                return json.loads(raw)
-            except Exception as exc:
-                last_err = exc
-                if _is_retryable_err(exc):
-                    if attempt == 0 and ("503" in str(exc) or "UNAVAILABLE" in str(exc) or "429" in str(exc)):
-                        time.sleep(0.8)
-                        continue
-                    break
-                raise
+                position_qty = 0.0
+                entry_price = 0.0
+                entry_time = None
 
-    raise last_err or RuntimeError("No supported Gemini model responded")
+        mark_equity = (
+            equity if position_qty == 0.0 else equity + position_qty * (px - entry_price)
+        )
+        peak_equity = max(peak_equity, mark_equity)
+        dd_pct = ((peak_equity - mark_equity) / peak_equity) * 100.0 if peak_equity > 0 else 0.0
 
+        if dd_pct > max_drawdown_pct * 100.0:
+            if position_qty > 0.0:
+                pnl = position_qty * (px - entry_price)
+                equity += pnl
+                trades.append(
+                    {
+                        "timestamp": entry_time,
+                        "entry": round(entry_price, 2),
+                        "exit": round(px, 2),
+                        "pnl": round(pnl, 2),
+                    }
+                )
+                position_qty = 0.0
+            trading_halted = True
+            rejected_orders += 1
 
-def _short_err(exc: Exception) -> str:
-    first_line = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
-    return first_line[:95]
+        equity_curve.append({"timestamp": ts, "equity": round(mark_equity, 2)})
 
+    eq_df = pd.DataFrame(equity_curve)
+    trades_df = pd.DataFrame(trades)
 
-def _extract_critic_text(data) -> str | None:
-    if isinstance(data, dict):
-        for key in ("hypothesis", "summary", "analysis", "note", "risk", "review", "observation"):
-            val = data.get(key)
-            if isinstance(val, list):
-                joined = "; ".join(str(x).strip() for x in val if str(x).strip())
-                if joined:
-                    return joined
-            elif val:
-                return str(val).strip()
-        for val in data.values():
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    elif isinstance(data, list) and data:
-        return "; ".join(str(x).strip() for x in data if str(x).strip())
-    return None
+    final_equity = float(eq_df["equity"].iloc[-1]) if not eq_df.empty else initial_capital
+    total_return_pct = ((final_equity - initial_capital) / initial_capital) * 100.0
 
+    if not eq_df.empty:
+        running_max = eq_df["equity"].cummax()
+        dd_series = ((running_max - eq_df["equity"]) / running_max) * 100.0
+        max_dd_pct = float(dd_series.max())
+    else:
+        max_dd_pct = 0.0
 
-def critic_agent(trades_df):
-    if trades_df.empty:
-        return {"status": "WAITING", "msg": "No completed trades yet to review."}
-
-    win_rate = float((trades_df["pnl"] > 0).mean() * 100)
-    avg_pnl = float(trades_df["pnl"].mean())
-    base_msg = f"{len(trades_df)} trades | Win rate: {win_rate:.1f}% | Avg PnL: ${avg_pnl:.2f}"
-
-    prompt = (
-        "You are CRITIC in a paper-trading research desk. Summarize risk/whipsaw hypotheses "
-        "without assuming causation. Return JSON: {\"hypothesis\": \"short string\"}. "
-        f"Stats: {base_msg}. Recent trades: {trades_df.tail(5).to_dict(orient='records')}"
-    )
-    try:
-        data = _call_gemini_json(prompt)
-        hyp = _extract_critic_text(data)
-        if hyp:
-            return {"status": "AI_REVIEWED", "msg": f"{base_msg} | AI: {hyp[:140]}"}
-        return {"status": "DEMO_REVIEWED", "msg": f"{base_msg} | err: Invalid JSON schema"}
-    except Exception as exc:
-        return {"status": "DEMO_REVIEWED", "msg": f"{base_msg} | err: {_short_err(exc)}"}
-
-
-def evolver_agent(strategy, trades_df=None):
-    candidate = strategy.copy()
-    default_fast = min(strategy["fast_ma"] + 2, 12)
-    candidate["version"] = "V1.1"
-    candidate["fast_ma"] = default_fast
-    default_note = f"Propose fast_ma {strategy['fast_ma']} -> {default_fast} (demo fallback)."
-
-    stats = ""
-    if trades_df is not None and not trades_df.empty:
-        win_rate = float((trades_df["pnl"] > 0).mean() * 100)
-        avg_pnl = float(trades_df["pnl"].mean())
-        stats = f"Trades: {len(trades_df)}, WinRate: {win_rate:.1f}%, AvgPnL: {avg_pnl:.2f}"
-
-    prompt = (
-        "You are EVOLVER. Propose ONE bounded change to fast_ma (integer between 3 and 12) "
-        "and slow_ma (integer between 12 and 30, always > fast_ma). Never touch risk limits. "
-        "Return JSON: {\"fast_ma\": int, \"slow_ma\": int, \"reason\": \"short string\"}. "
-        f"Current: {strategy}. {stats}"
-    )
-    try:
-        data = _call_gemini_json(prompt)
-        if isinstance(data, dict):
-            f_ma = max(3, min(12, int(data.get("fast_ma", default_fast))))
-            s_ma = max(f_ma + 3, min(30, int(data.get("slow_ma", strategy["slow_ma"]))))
-            candidate["fast_ma"] = f_ma
-            candidate["slow_ma"] = s_ma
-            reason = str(data.get("reason", "AI bounded MA adjustment")).strip()[:120]
-            return candidate, f"AI V1.1: MA({f_ma}/{s_ma}) — {reason}"
-        return candidate, f"{default_note} [Invalid JSON schema]"
-    except Exception as exc:
-        return candidate, f"{default_note} [{_short_err(exc)}]"
-
-
-def validator_agent(base_res, cand_res):
-    passed = (cand_res["total_return_pct"] > base_res["total_return_pct"]) and (
-        cand_res["max_drawdown_pct"] <= base_res["max_drawdown_pct"] + 2.0
-    )
-    verdict = "PASS (Ready for Human Approval)" if passed else "REJECT (Keep Baseline)"
-    return {"passed": passed, "verdict": verdict}
+    return {
+        "equity_curve": eq_df,
+        "trades": trades_df,
+        "final_equity": final_equity,
+        "total_return_pct": total_return_pct,
+        "max_drawdown_pct": max_dd_pct,
+        "rejected_orders": rejected_orders,
+    } 
