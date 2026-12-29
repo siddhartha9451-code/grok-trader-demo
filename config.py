@@ -1,4 +1,4 @@
- BASELINE_STRATEGY = {
+BASELINE_STRATEGY = {
     "version": "V1.0",
     "fast_ma": 5,
     "slow_ma": 15,
