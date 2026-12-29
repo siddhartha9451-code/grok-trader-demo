@@ -35,7 +35,6 @@ def backtest_ma_crossover(
     data["fast"] = data["close"].rolling(fast_ma).mean()
     data["slow"] = data["close"].rolling(slow_ma).mean()
 
-    # Next-bar execution to prevent lookahead bias
     signal = (data["fast"] > data["slow"]).astype(int).shift(1).fillna(0)
 
     equity = initial_capital
@@ -76,8 +75,13 @@ def backtest_ma_crossover(
                 position_qty = 0.0
                 entry_price = 0.0
                 entry_time = None
+        else:
+            if desired_long and position_qty == 0.0:
+                rejected_orders += 1
 
-        mark_equity = equity if position_qty == 0.0 else equity + position_qty * (px - entry_price)
+        mark_equity = (
+            equity if position_qty == 0.0 else equity + position_qty * (px - entry_price)
+        )
         peak_equity = max(peak_equity, mark_equity)
         dd_pct = ((peak_equity - mark_equity) / peak_equity) * 100.0 if peak_equity > 0 else 0.0
 
@@ -94,8 +98,9 @@ def backtest_ma_crossover(
                     }
                 )
                 position_qty = 0.0
+                entry_price = 0.0
+                entry_time = None
             trading_halted = True
-            rejected_orders += 1
 
         equity_curve.append({"timestamp": ts, "equity": round(mark_equity, 2)})
 
