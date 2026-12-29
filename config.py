@@ -1,4 +1,4 @@
-BASELINE_STRATEGY = {
+ BASELINE_STRATEGY = {
     "version": "V1.0",
     "fast_ma": 5,
     "slow_ma": 15,
@@ -16,4 +16,4 @@ STRATEGY_BOUNDS = {
     "slow_ma_min": 12,
     "slow_ma_max": 30,
     "min_spread": 3,
-} 
+}
