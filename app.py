@@ -1,86 +1,103 @@
 import streamlit as st
-from config import RISK_LIMITS, BASELINE_STRATEGY
-from broker import generate_synthetic_data, run_paper_backtest
 from agents import (
-    scout_agent, trader_agent, risk_agent,
-    critic_agent, evolver_agent, validator_agent
+    critic_agent,
+    evolver_agent,
+    risk_agent,
+    scout_agent,
+    trader_agent,
+    validator_agent,
 )
+from broker import backtest_ma_crossover, generate_synthetic_ohlcv
+from config import BASELINE_STRATEGY, RISK_LIMITS
 
 st.set_page_config(page_title="6-Agent AI Trader (Demo)", layout="wide")
-
-# Cream, Black & Orange Theme CSS
-st.markdown("""
-<style>
-.stApp { background-color: #FAF6F0; color: #1A1A1A; }
-.card {
-    background-color: #FFFFFF;
-    border: 2px solid #1A1A1A;
-    border-left: 6px solid #FF6B00;
-    padding: 12px;
-    border-radius: 6px;
-    margin-bottom: 10px;
-}
-</style>
-""", unsafe_allow_html=True)
-
-st.title("6-Agent Trading Research Desk (Offline Demo Mode)")
-st.caption("Synthetic data • Zero API cost • Paper trading only • No live keys")
 
 if "active_strategy" not in st.session_state:
     st.session_state.active_strategy = BASELINE_STRATEGY.copy()
 
-# Sidebar Controls (Human Operator)
-st.sidebar.header("Operator Controls")
-seed = st.sidebar.number_input("Synthetic Data Seed", value=42, step=1)
-if st.sidebar.button("Reset to V1.0 Baseline"):
-    st.session_state.active_strategy = BASELINE_STRATEGY.copy()
+if "ai_cache" not in st.session_state:
+    st.session_state.ai_cache = {}
 
-df = generate_synthetic_data(seed=int(seed))
-base_res = run_paper_backtest(df, st.session_state.active_strategy, RISK_LIMITS)
-cand_strategy, evo_note = evolver_agent(st.session_state.active_strategy)
-cand_res = run_paper_backtest(df, cand_strategy, RISK_LIMITS)
-val_res = validator_agent(base_res, cand_res)
+st.title("6-Agent AI Trader (Paper Research Desk)")
+st.caption("Synthetic data • Free-tier Gemini API (cached per run) • Paper trading only • No live capital")
 
-# 6 Agent Cards
+with st.sidebar:
+    st.header("Operator Controls")
+    seed = st.number_input("Synthetic Data Seed", min_value=1, max_value=9999, value=42, step=1)
+    run_ai_now = st.button("Run AI Critic & Evolver", width="stretch")
+    if st.button("Reset to V1.0 Baseline", width="stretch"):
+        st.session_state.active_strategy = BASELINE_STRATEGY.copy()
+        st.session_state.ai_cache = {}
+        st.rerun()
+
+df = generate_synthetic_ohlcv(seed=int(seed), bars=200)
+active = st.session_state.active_strategy
+
+base_res = backtest_ma_crossover(
+    df,
+    fast_ma=active["fast_ma"],
+    slow_ma=active["slow_ma"],
+    max_drawdown_pct=RISK_LIMITS["max_drawdown_pct"],
+)
+
+cache_key = f"{int(seed)}|{active['version']}|{active['fast_ma']}|{active['slow_ma']}"
+if run_ai_now or cache_key not in st.session_state.ai_cache:
+    critic_out = critic_agent(base_res["trades"])
+    cand_strategy, evo_note = evolver_agent(active, base_res["trades"])
+    st.session_state.ai_cache[cache_key] = {
+        "critic": critic_out,
+        "candidate": cand_strategy,
+        "evo_note": evo_note,
+    }
+
+cached = st.session_state.ai_cache[cache_key]
+critic_out = cached["critic"]
+cand_strategy = cached["candidate"]
+evo_note = cached["evo_note"]
+
+cand_res = backtest_ma_crossover(
+    df,
+    fast_ma=cand_strategy["fast_ma"],
+    slow_ma=cand_strategy["slow_ma"],
+    max_drawdown_pct=RISK_LIMITS["max_drawdown_pct"],
+)
+
+scout_out = scout_agent(df)
+trader_out = trader_agent(active)
+risk_out = risk_agent(RISK_LIMITS, base_res["rejected_orders"])
+validator_out = validator_agent(base_res, cand_res)
+
 st.subheader("The Six Agents")
-c1, c2, c3 = st.columns(3)
-c4, c5, c6 = st.columns(3)
+row1 = st.columns(3)
+row1[0].info(f"**SCOUT**\n\n{scout_out['msg']}")
+row1[1].info(f"**TRADER**\n\n{trader_out['msg']}")
+row1[2].info(f"**RISK**\n\n{risk_out['msg']}")
 
-agents_ui = [
-    (c1, "SCOUT", scout_agent(df)["msg"]),
-    (c2, "TRADER", trader_agent(st.session_state.active_strategy)["msg"]),
-    (c3, "RISK", risk_agent(RISK_LIMITS, len(base_res["rejected"]))["msg"]),
-    (c4, "CRITIC", critic_agent(base_res["trades"])["msg"]),
-    (c5, "EVOLVER", evo_note),
-    (c6, "VALIDATOR", val_res["verdict"]),
-]
+row2 = st.columns(3)
+row2[0].info(f"**CRITIC**\n\n{critic_out['msg']}")
+row2[1].info(f"**EVOLVER**\n\n{evo_note}")
+row2[2].info(f"**VALIDATOR**\n\n{validator_out['verdict']}")
 
-for col, title, text in agents_ui:
-    with col:
-        st.markdown(f'<div class="card"><b>{title}</b><br>{text}</div>', unsafe_allow_html=True)
-
-# Metrics & Chart
-st.subheader(f"Paper Equity Curve — Active: {st.session_state.active_strategy['version']}")
+st.subheader(f"Paper Equity Curve — Active: {active['version']}")
 m1, m2, m3 = st.columns(3)
 m1.metric("Final Equity", f"${base_res['final_equity']:,.2f}")
-m2.metric("Net Return", f"{base_res['total_return_pct']}%")
-m3.metric("Max Drawdown", f"{base_res['max_drawdown_pct']}%")
-st.line_chart(base_res["equity_curve"].set_index("timestamp")["equity"])
+m2.metric("Net Return", f"{base_res['total_return_pct']:.2f}%")
+m3.metric("Max Drawdown", f"{base_res['max_drawdown_pct']:.2f}%")
 
-# Human Approval Gate
+if not base_res["equity_curve"].empty:
+    st.line_chart(base_res["equity_curve"].set_index("timestamp")["equity"], width="stretch")
+
 st.subheader("Strategy Approval Queue")
-st.write(f"**Candidate ({cand_strategy['version']}) Return:** {cand_res['total_return_pct']}% | **Max DD:** {cand_res['max_drawdown_pct']}%")
-if val_res["passed"]:
-    if st.button("Approve & Promote Candidate to Paper Mode"):
-        st.session_state.active_strategy = cand_strategy
-        st.success("Candidate promoted to paper mode!")
-        st.rerun()
-else:
-    st.info("Validator rejected the candidate. Keeping current baseline.")
+st.write(
+    f"**Candidate ({cand_strategy['version']})** Return: **{cand_res['total_return_pct']:.1f}%** | "
+    f"Max DD: **{cand_res['max_drawdown_pct']:.2f}%**"
+)
+if st.button("Approve & Promote Candidate to Paper Mode"):
+    st.session_state.active_strategy = cand_strategy.copy()
+    st.rerun()
 
-# Trade Journal
 st.subheader("Simulated Trade Journal")
-if not base_res["trades"].empty:
-    st.dataframe(base_res["trades"], use_container_width=True)
+if base_res["trades"].empty:
+    st.write("No completed trades for this seed.")
 else:
-    st.write("No completed trades in this window.")
+    st.dataframe(base_res["trades"], width="stretch") 
