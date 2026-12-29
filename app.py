@@ -1,4 +1,4 @@
- import altair as alt
+import altair as alt
 import streamlit as st
 from agents import (
     critic_agent,
