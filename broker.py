@@ -1,92 +1,122 @@
+ import numpy as np
 import pandas as pd
-import numpy as np
 
-def generate_synthetic_data(n_bars=200, seed=42):
-    np.random.seed(seed)
-    dates = pd.date_range("2026-01-01", periods=n_bars, freq="1h")
-    returns = np.random.normal(0.0003, 0.012, n_bars)
-    close = 100.0 * np.exp(np.cumsum(returns))
-    df = pd.DataFrame({
-        "timestamp": dates,
-        "open": close * (1 + np.random.normal(0, 0.002, n_bars)),
-        "high": close * (1 + np.abs(np.random.normal(0, 0.005, n_bars))),
-        "low": close * (1 - np.abs(np.random.normal(0, 0.005, n_bars))),
-        "close": close,
-        "volume": np.random.randint(100, 1000, n_bars),
-    })
-    return df
 
-def run_paper_backtest(df, strategy, risk_limits, initial_cash=10000.0):
+def generate_synthetic_ohlcv(seed: int = 42, bars: int = 200) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    returns = rng.normal(loc=0.0006, scale=0.012, size=bars)
+    close = 100.0 * np.cumprod(1.0 + returns)
+
+    open_px = np.concatenate([[100.0], close[:-1]])
+    spread = np.abs(rng.normal(0.006, 0.004, size=bars))
+    high = np.maximum(open_px, close) * (1.0 + spread)
+    low = np.minimum(open_px, close) * (1.0 - spread)
+
+    timestamps = pd.date_range("2026-01-01 00:00:00", periods=bars, freq="6h")
+    return pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": np.round(open_px, 2),
+            "high": np.round(high, 2),
+            "low": np.round(low, 2),
+            "close": np.round(close, 2),
+        }
+    )
+
+
+def backtest_ma_crossover(
+    df: pd.DataFrame,
+    fast_ma: int,
+    slow_ma: int,
+    initial_capital: float = 10000.0,
+    max_drawdown_pct: float = 0.10,
+) -> dict:
     data = df.copy()
-    data["fast_ma"] = data["close"].rolling(strategy["fast_ma"]).mean()
-    data["slow_ma"] = data["close"].rolling(strategy["slow_ma"]).mean()
+    data["fast"] = data["close"].rolling(fast_ma).mean()
+    data["slow"] = data["close"].rolling(slow_ma).mean()
 
-    cash = initial_cash
-    position = 0.0
+    # Next-bar execution to prevent lookahead bias
+    signal = (data["fast"] > data["slow"]).astype(int).shift(1).fillna(0)
+
+    equity = initial_capital
+    position_qty = 0.0
     entry_price = 0.0
-    peak_equity = initial_cash
+    entry_time = None
+
     equity_curve = []
     trades = []
-    rejected = []
+    peak_equity = initial_capital
+    rejected_orders = 0
+    trading_halted = False
 
     for i in range(1, len(data)):
-        prev_row = data.iloc[i - 1]
-        row = data.iloc[i]
-        price = row["open"]  # Next-bar open execution (no look-ahead)
-        equity = cash + position * price
-        peak_equity = max(peak_equity, equity)
-        drawdown = (peak_equity - equity) / peak_equity
-        equity_curve.append({"timestamp": row["timestamp"], "equity": equity})
+        px = float(data["close"].iloc[i])
+        ts = data["timestamp"].iloc[i]
+        desired_long = int(signal.iloc[i]) == 1
 
-        if pd.isna(prev_row["slow_ma"]):
-            continue
+        if not trading_halted:
+            if desired_long and position_qty == 0.0:
+                alloc = equity * 0.95
+                position_qty = alloc / px
+                entry_price = px
+                entry_time = ts
+            elif (not desired_long) and position_qty > 0.0:
+                exit_val = position_qty * px
+                entry_val = position_qty * entry_price
+                pnl = exit_val - entry_val
+                equity += pnl
+                trades.append(
+                    {
+                        "timestamp": entry_time,
+                        "entry": round(entry_price, 2),
+                        "exit": round(px, 2),
+                        "pnl": round(pnl, 2),
+                    }
+                )
+                position_qty = 0.0
+                entry_price = 0.0
+                entry_time = None
 
-        # Simple crossover signal
-        buy_signal = prev_row["fast_ma"] > prev_row["slow_ma"] and position == 0
-        sell_signal = prev_row["fast_ma"] < prev_row["slow_ma"] and position > 0
+        mark_equity = equity if position_qty == 0.0 else equity + position_qty * (px - entry_price)
+        peak_equity = max(peak_equity, mark_equity)
+        dd_pct = ((peak_equity - mark_equity) / peak_equity) * 100.0 if peak_equity > 0 else 0.0
 
-        if buy_signal:
-            # Deterministic Risk Check
-            if drawdown >= risk_limits["max_drawdown_pct"]:
-                rejected.append({
-                    "timestamp": row["timestamp"],
-                    "reason": f"Drawdown limit hit ({drawdown:.1%})"
-                })
-                continue
+        if dd_pct > max_drawdown_pct * 100.0:
+            if position_qty > 0.0:
+                pnl = position_qty * (px - entry_price)
+                equity += pnl
+                trades.append(
+                    {
+                        "timestamp": entry_time,
+                        "entry": round(entry_price, 2),
+                        "exit": round(px, 2),
+                        "pnl": round(pnl, 2),
+                    }
+                )
+                position_qty = 0.0
+            trading_halted = True
+            rejected_orders += 1
 
-            alloc = equity * risk_limits["max_position_pct"]
-            exec_price = price * (1 + risk_limits["slippage_pct"])
-            qty = alloc / exec_price
-            fee = alloc * risk_limits["fee_pct"]
-            if cash >= (alloc + fee):
-                cash -= (alloc + fee)
-                position = qty
-                entry_price = exec_price
-
-        elif sell_signal:
-            exec_price = price * (1 - risk_limits["slippage_pct"])
-            proceeds = position * exec_price
-            fee = proceeds * risk_limits["fee_pct"]
-            pnl = (exec_price - entry_price) * position - fee
-            cash += (proceeds - fee)
-            trades.append({
-                "timestamp": row["timestamp"],
-                "entry": round(entry_price, 2),
-                "exit": round(exec_price, 2),
-                "pnl": round(pnl, 2),
-            })
-            position = 0.0
+        equity_curve.append({"timestamp": ts, "equity": round(mark_equity, 2)})
 
     eq_df = pd.DataFrame(equity_curve)
-    final_equity = eq_df["equity"].iloc[-1] if not eq_df.empty else initial_cash
-    total_return = (final_equity - initial_cash) / initial_cash
-    max_dd = ((eq_df["equity"].cummax() - eq_df["equity"]) / eq_df["equity"].cummax()).max() if not eq_df.empty else 0.0
+    trades_df = pd.DataFrame(trades)
+
+    final_equity = float(eq_df["equity"].iloc[-1]) if not eq_df.empty else initial_capital
+    total_return_pct = ((final_equity - initial_capital) / initial_capital) * 100.0
+
+    if not eq_df.empty:
+        running_max = eq_df["equity"].cummax()
+        dd_series = ((running_max - eq_df["equity"]) / running_max) * 100.0
+        max_dd_pct = float(dd_series.max())
+    else:
+        max_dd_pct = 0.0
 
     return {
         "equity_curve": eq_df,
-        "trades": pd.DataFrame(trades),
-        "rejected": pd.DataFrame(rejected),
-        "total_return_pct": round(total_return * 100, 2),
-        "max_drawdown_pct": round(max_dd * 100, 2),
-        "final_equity": round(final_equity, 2),
+        "trades": trades_df,
+        "final_equity": final_equity,
+        "total_return_pct": total_return_pct,
+        "max_drawdown_pct": max_dd_pct,
+        "rejected_orders": rejected_orders,
     }
