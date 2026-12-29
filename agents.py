@@ -84,7 +84,6 @@ def _call_gemini_json(prompt: str, model: str | None = None):
                 continue
             raise
 
-    # Agar static candidates 404 de rahe hon, to account ke liye available Gemini model try karein
     for m in _discover_gemini_models(client):
         if m in models_to_try:
             continue
@@ -113,6 +112,24 @@ def _short_err(exc: Exception) -> str:
     return first_line[:95]
 
 
+def _extract_critic_text(data) -> str | None:
+    if isinstance(data, dict):
+        for key in ("hypothesis", "summary", "analysis", "note", "risk", "review", "observation"):
+            val = data.get(key)
+            if isinstance(val, list):
+                joined = "; ".join(str(x).strip() for x in val if str(x).strip())
+                if joined:
+                    return joined
+            elif val:
+                return str(val).strip()
+        for val in data.values():
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    elif isinstance(data, list) and data:
+        return "; ".join(str(x).strip() for x in data if str(x).strip())
+    return None
+
+
 def critic_agent(trades_df):
     if trades_df.empty:
         return {"status": "WAITING", "msg": "No completed trades yet to review."}
@@ -128,9 +145,9 @@ def critic_agent(trades_df):
     )
     try:
         data = _call_gemini_json(prompt)
-        if isinstance(data, dict) and data.get("hypothesis"):
-            hyp = str(data["hypothesis"]).strip()[:140]
-            return {"status": "AI_REVIEWED", "msg": f"{base_msg} | AI: {hyp}"}
+        hyp = _extract_critic_text(data)
+        if hyp:
+            return {"status": "AI_REVIEWED", "msg": f"{base_msg} | AI: {hyp[:140]}"}
         return {"status": "DEMO_REVIEWED", "msg": f"{base_msg} | err: Invalid JSON schema"}
     except Exception as exc:
         return {"status": "DEMO_REVIEWED", "msg": f"{base_msg} | err: {_short_err(exc)}"}
